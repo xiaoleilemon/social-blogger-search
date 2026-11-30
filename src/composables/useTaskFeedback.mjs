@@ -12,11 +12,15 @@ export function useTaskFeedback() {
   const toastType = ref('loading');
   const toastLoading = computed(() => toastType.value === 'loading');
   const taskNotice = ref('');
+  const missingTargetAction = ref(null);
+  const endPausedAction = ref(null);
+  const endingMissingTarget = ref(false);
+  let disposed = false;
   const noticeRequiresReopen = ref(false);
   let timer = null;
 
   const cancelTimer = () => { if (timer !== null) clearTimeout(timer); timer = null; };
-  const clearNotice = () => { taskNotice.value = ''; noticeRequiresReopen.value = false; };
+  const clearNotice = () => { missingTargetAction.value = null; endPausedAction.value = null; taskNotice.value = ''; noticeRequiresReopen.value = false; };
   const hide = () => { cancelTimer(); toastVisible.value = false; };
   const progress = (text, { stopping = false } = {}) => {
     cancelTimer();
@@ -39,9 +43,13 @@ export function useTaskFeedback() {
       ? 8000 : kind === 'success' || (stopped && !failCount) ? 3000 : 5000;
     timer = setTimeout(() => { timer = null; toastVisible.value = false; }, duration);
   };
-  const fail = (error, { persist = false, requiresReopen = !!error?.requiresReopen } = {}) => {
+  const fail = (error, { persist = false, requiresReopen = !!error?.requiresReopen, fallbackEndAction = null } = {}) => {
     const text = errorText(error);
     finish(text, { type: 'error' });
+    missingTargetAction.value = error?.endMissingTarget || null;
+    if (!error?.taskEnded && !missingTargetAction.value) {
+      endPausedAction.value = error?.endPausedTask || (!requiresReopen && !error?.cause?.requiresReopen ? fallbackEndAction : null);
+    }
     if (persist || requiresReopen || error?.stopPolling) {
       taskNotice.value = text;
       noticeRequiresReopen.value = requiresReopen;
@@ -52,6 +60,40 @@ export function useTaskFeedback() {
     noticeRequiresReopen.value = false;
   };
 
-  onUnmounted(() => { hide(); clearNotice(); });
-  return { toastVisible, toastText, toastType, toastLoading, taskNotice, noticeRequiresReopen, begin, progress, finish, fail, recordFailure, hide, clearNotice };
+  const endMissingTargetTask = async (loading, recoverable, requiresReopen, onRestored, onEnded, action = missingTargetAction) => {
+    const end = action.value;
+    if (!end || loading.value) return;
+    const reopenBeforeEnding = noticeRequiresReopen.value;
+    endingMissingTarget.value = true;
+    loading.value = true;
+    begin('正在结束任务…');
+    let restoredTask;
+    try {
+      const result = await end();
+      if (disposed) return;
+      restoredTask = result?.restoredTask;
+      if (result === true) {
+        recoverable.value = false;
+        hide();
+        await onEnded?.();
+      }
+    } catch (error) {
+      if (disposed) return;
+      if (requiresReopen) requiresReopen.value = !!error.requiresReopen;
+      fail(error, { persist: true, requiresReopen: reopenBeforeEnding || !!error.requiresReopen });
+      if (!action.value && (action === missingTargetAction || !error.requiresReopen)) {
+        action.value = end;
+        if (end.notice) taskNotice.value = `${taskNotice.value} ${end.notice}`;
+      }
+    } finally {
+      if (!disposed) {
+        endingMissingTarget.value = false;
+        loading.value = false;
+      }
+    }
+    if (!disposed && restoredTask) return onRestored(restoredTask);
+  };
+
+  onUnmounted(() => { disposed = true; hide(); clearNotice(); });
+  return { endPausedAction, endingMissingTarget, missingTargetAction, endMissingTargetTask, toastVisible, toastText, toastType, toastLoading, taskNotice, noticeRequiresReopen, begin, progress, finish, fail, recordFailure, hide, clearNotice };
 }

@@ -8,6 +8,63 @@ import { fakeTable, loadModules } from './helpers.mjs';
 const flush = async () => { await new Promise(setImmediate); await nextTick(); };
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 const storageKey = 'blogger_search_stream_task_v1';
+const writesTaskProgress = key => key === storageKey || key.startsWith(storageKey + ':progress:');
+const writesFinishedMarker = key => writesTaskProgress(key) && key.endsWith(':finished');
+
+test('独立作者旧20条追加批次部分落表后再次超时，只补原批次，后续正常恢复40条且按 ID 筛选', async t => {
+  const history = Array.from({ length: 20000 }, (_, index) => ({ recordId: `old-${index}`, fields: { id: `unrelated-${index}` } }));
+  history[0].fields.id = 'author-1';
+  history[1].fields.id = 'author-21';
+  const authors = Array.from({ length: 60 }, (_, index) => ({ user_id: `author-${index + 1}` }));
+  const table = fakeTable('target', '作者', [{ id: 'id', name: '作者ID', type: 1 }], history);
+  const reads = [], writes = [], ranges = [];
+  table.getRecordsByPage = async ({ filter, pageToken, pageSize }) => {
+    reads.push(filter);
+    const candidates = filter ? table.records.filter(row => filter.conditions.some(condition => row.fields[condition.fieldId] === condition.value)) : table.records;
+    const start = Number(pageToken || 0), end = start + pageSize;
+    return { records: candidates.slice(start, end), hasMore: end < candidates.length, pageToken: String(end) };
+  };
+  const add = table.addRecords;
+  await add(authors.slice(0, 7).map(row => [{ fieldId: 'id', value: row.user_id }]));
+  table.addRecords = async rows => {
+    writes.push(rows.length);
+    if (writes.length === 1) { await add(rows.slice(0, 5)); throw new Error('模拟补写响应超时'); }
+    return add(rows);
+  };
+  const scheduled = [], timeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    if ([2000, 4000, 8000, 16000, 30000].includes(ms)) { scheduled.push(callback); return {}; }
+    return timeout(callback, ms, ...args);
+  });
+  const host = await mount(t, host => {
+    host.state.tables.push(table);
+    host.state.saved[storageKey] = { taskId: 'old-short-task', baseId: 'base-1', targetTableId: 'target', cursor: '',
+      selectedFieldKeys: ['user_id'], writeMode: 'append', appendState: { totalCount: 20, pending: {
+        fieldIds: ['id'], keys: authors.slice(0, 20).map(row => JSON.stringify([row.user_id])), knownRecordIds: ['old-0'],
+      } } };
+    const request = host.state.axiosHandler;
+    host.state.axiosHandler = async config => {
+      if (config.url.endsWith('/list')) {
+        const start = Number(config.data.after_id || 0), end = Math.min(start + config.data.limit, authors.length);
+        ranges.push(config.data.limit);
+        return { data: { sta: 0, data: { items: authors.slice(start, end), next_cursor: String(end), has_more: end < authors.length } } };
+      }
+      if (config.url.includes('/search/task?')) return { data: { sta: 0, data: { status: 1 } } };
+      return request(config);
+    };
+  });
+  for (let i = 0; i < 8 && !scheduled.length; i++) await flush();
+  assert.equal(ranges[0], 20);
+  assert.equal(table.records.length, 20012);
+  assert.equal(host.state.saved[storageKey].cursor, '');
+  assert.equal(scheduled.length, 1);
+  await scheduled.shift()();
+  assert.deepEqual(ranges.slice(0, 3), [20, 20, 40]);
+  assert.deepEqual(writes, [13, 8, 40]);
+  assert.deepEqual(table.records.slice(20000).map(row => row.fields.id), authors.map(row => row.user_id));
+  assert.deepEqual(table.records.slice(0, 2).map(row => row.recordId), ['old-0','old-1']);
+  assert.deepEqual(reads.map(filter => filter?.conditions.length), [20, 20, 40]);
+});
 
 async function mount(t, configure = () => {}, existingHost = null) {
   const host = existingHost || await loadModules(['/src/components/BloggerSearch.vue'], 'development', { mockAxios: true });
@@ -95,7 +152,7 @@ test('旧任务保存失败需重开时，更换密钥不能清保护或创建�
     host.state.saved[storageKey] = { taskId: 'old', baseId: 'base-1' };
     const save = host.sdk.bridge.setData; let failures = 0;
     host.sdk.bridge.setData = async (key, value) => {
-      if (key === storageKey && failures++ < 2) throw new Error('飞书写入任务进度失败');
+      if (writesTaskProgress(key) && failures++ < 2) throw new Error('飞书写入任务进度失败');
       return save(key, value);
     };
   });
@@ -133,7 +190,7 @@ for (const stage of ['getData', 'getSelection']) {
       host.state.saved[storageKey] = { taskId: 'old', baseId: 'base-1', cursor: 'old-cursor', writtenCount: 20 };
       const read = host.sdk.bridge.getData, selection = host.sdk.base.getSelection;
       host.sdk.bridge.getData = async key => {
-        if (key === storageKey) {
+        if (writesTaskProgress(key)) {
           readingTask = true;
           if (stage === 'getData' && blocked) throw new Error('临时读取恢复进度失败');
         }
@@ -169,7 +226,7 @@ for (const applied of [false, true]) {
       host.state.saved[storageKey] = { taskId: 'old', baseId: 'base-1', cursor: 'last-cursor', writtenCount: 20 };
       const save = host.sdk.bridge.setData, request = host.state.axiosHandler;
       host.sdk.bridge.setData = async (key, value) => {
-        if (key === storageKey && !value.taskId && ++clearAttempts === 1) {
+        if (writesFinishedMarker(key) && ++clearAttempts === 1) {
           if (applied) await save(key, value);
           throw new Error('清理请求连接失败');
         }
@@ -197,7 +254,7 @@ test('终态清理失败晚于卸载时不回写旧页面，新实例可清理�
     host.state.saved[storageKey] = { taskId: 'old', baseId: 'base-1', cursor: 'last-cursor', writtenCount: 20 };
     const save = host.sdk.bridge.setData, request = host.state.axiosHandler;
     host.sdk.bridge.setData = async (key, value) => {
-      if (key === storageKey && !value.taskId && ++clearAttempts === 1) {
+      if (writesFinishedMarker(key) && ++clearAttempts === 1) {
         await gate.promise;
         throw new Error('旧清理请求失败');
       }
@@ -255,17 +312,17 @@ for (const phase of ['identity', 'poll']) {
     const host = await mount(t, host => {
       const save = host.sdk.bridge.setData;
       host.sdk.bridge.setData = async (key, value) => {
-        if (key === storageKey && (phase === 'identity' || writes++ > 0)) throw new Error('保存任务进度失败');
+        if (writesTaskProgress(key) && (phase === 'identity' || writes++ > 0)) throw new Error('保存任务进度失败');
         return save(key, value);
       };
     });
     host.view.form.value.keyword = '猫';
     await host.view.handleTaskAction(); await flush();
-    assert.equal(host.view.noticeRequiresReopen.value, true);
     const paused = await host.button();
-    assert.equal(paused.disabled, true);
-    assert.equal(paused.text, phase === 'identity' ? '请重新进入插件' : '请重新进入插件恢复');
-    if (phase === 'identity') assert.match(host.view.taskNotice.value, /任务已创建.*未能确认保存.*勿重复启动/);
+    assert.equal(host.view.noticeRequiresReopen.value, phase === 'poll');
+    assert.equal(paused.disabled, phase === 'poll');
+    assert.equal(paused.text, phase === 'identity' ? '恢复任务' : '请重新进入插件恢复');
+    if (phase === 'identity') assert.match(host.view.taskNotice.value, /保存任务进度失败/);
     host.props.api_key = 'updated-key'; await flush();
     await host.view.handleTaskAction(); await host.view.submit();
     assert.equal(host.requests.filter(config => config.method === 'post' && config.url.endsWith('/blogger/search/task')).length, 1);
@@ -280,7 +337,7 @@ test('终态清理等待时不再提供停止，但清理完成前不能创建�
     host.state.saved[storageKey] = { taskId: 'old', baseId: 'base-1' };
     const save = host.sdk.bridge.setData;
     host.sdk.bridge.setData = async (key, value) => {
-      if (key === storageKey && !value.taskId) await clear.promise;
+      if (writesTaskProgress(key) && !value.taskId) await clear.promise;
       return save(key, value);
     };
     const request = host.state.axiosHandler;
@@ -351,7 +408,7 @@ test('重进先等待旧清理，完成后新任务记录不被旧实例擦除',
     host.state.saved[storageKey] = { taskId: 'previous', baseId: 'base-1' };
     const save = host.sdk.bridge.setData, request = host.state.axiosHandler;
     host.sdk.bridge.setData = async (key, value) => {
-      if (key === storageKey && !value.taskId && ++clears === 1) { entered.resolve(); await clear.promise; }
+      if (writesFinishedMarker(key) && ++clears === 1) { entered.resolve(); await clear.promise; }
       return save(key, value);
     };
     host.state.axiosHandler = async config => config.url.includes('task?task_id=previous')
@@ -383,7 +440,7 @@ test('后续定时轮询保存和补存失败时正确暂停，不留下永久�
   assert.equal(scheduled.length, 1);
   const save = host.sdk.bridge.setData; let attempts = 0;
   host.sdk.bridge.setData = async (key, value) => {
-    if (key === storageKey) { attempts++; throw new Error('后续保存失败'); }
+    if (writesTaskProgress(key)) { attempts++; throw new Error('后续保存失败'); }
     return save(key, value);
   };
   await scheduled.shift()(); await flush();
@@ -423,7 +480,7 @@ test('身份保存尚未结束时重进等待旧保存，只由新实例轮询',
   const old = await mount(t);
   const save = old.sdk.bridge.setData;
   old.sdk.bridge.setData = async (key, value) => {
-    if (key === storageKey) { writing.resolve(); await release.promise; }
+    if (writesTaskProgress(key)) { writing.resolve(); await release.promise; }
     return save(key, value);
   };
   try {
@@ -444,12 +501,12 @@ test('创建成功但身份保存失败，重进补存原身份而不重复创�
   const old = await mount(t);
   const save = old.sdk.bridge.setData;
   old.sdk.bridge.setData = async (key, value) => {
-    if (key === storageKey) throw new Error('身份保存失败');
+    if (writesTaskProgress(key)) throw new Error('身份保存失败');
     return save(key, value);
   };
   old.view.form.value.keyword = '猫'; await old.view.handleTaskAction();
   assert.equal(old.state.saved[storageKey], undefined);
-  assert.equal(old.view.noticeRequiresReopen.value, true);
+  assert.equal((await old.button()).text, '恢复任务');
   old.unmount(); old.sdk.bridge.setData = save;
   const reopened = await mount(t, () => {}, old);
   assert.equal(reopened.view.searchTask.getActiveTask().taskId, 'new');
@@ -529,7 +586,7 @@ for (const failures of [1, 2]) {
       host.state.saved[storageKey] = { taskId: 'same-task', baseId: 'base-1', targetTableId: 'target', selectedFieldKeys: ['user_id'], writeMode: 'append', cursor: '' };
       const save = host.sdk.bridge.setData;
       host.sdk.bridge.setData = async (key, task) => {
-        if (key === storageKey && task.cursor === 'next' && ++progressSaves <= failures) throw new Error('批次进度保存失败');
+        if (writesTaskProgress(key) && task.cursor === 'next' && ++progressSaves <= failures) throw new Error('批次进度保存失败');
         return save(key, task);
       };
       const request = host.state.axiosHandler;
@@ -606,20 +663,31 @@ for (const mode of ['append', 'upsert']) {
 }
 
 
-test('写入前核对检查点保存失败时，不发送SDK新增并保持重进保护', async t => {
+test('写入前核对检查点保存失败时，不发送SDK新增，仍可结束已确认的原任务', async t => {
+  let status = 0, rejectEnding = true, stops = 0;
   const host = await mount(t, host => {
     const table = fakeTable('target', '作者', [{ id: 'id', name: '作者ID', type: 1 }]);
     host.state.tables.push(table);
     host.state.saved[storageKey] = { taskId: 'task', baseId: 'base-1', targetTableId: 'target', selectedFieldKeys: ['user_id'], writeMode: 'append', cursor: '' };
     const save = host.sdk.bridge.setData;
     host.sdk.bridge.setData = async (key, task) => {
-      if (key === storageKey && task.appendState?.pending) throw new Error('保存批次核对进度失败');
+      if (writesFinishedMarker(key) && rejectEnding) return false;
+      if (writesTaskProgress(key) && task.appendState?.pending) throw new Error('保存批次核对进度失败');
       return save(key, task);
     };
     const request = host.state.axiosHandler;
-    host.state.axiosHandler = async config => config.url.endsWith('/list')
-      ? { data: { sta: 0, data: { items: [{ user_id: 'a' }], next_cursor: 'next', has_more: false } } }
-      : request(config);
+    host.state.axiosHandler = async config => {
+      if (config.url.endsWith('/list')) {
+        return { data: { sta: 0, data: { items: [{ user_id: 'a' }], next_cursor: 'next', has_more: false } } };
+      }
+      if (config.url.endsWith('/cancel')) {
+        assert.equal(config.data.task_id, 'task');
+        stops++;
+        return { data: { sta: 0, data: { status: 0, cancel_requested: true } } };
+      }
+      if (config.url.includes('task?task_id=task')) return { data: { sta: 0, data: { status } } };
+      return request(config);
+    };
   });
   assert.equal(host.state.tables[0].records.length, 0);
   assert.equal(host.state.tables[0].writes, 0);
@@ -628,9 +696,131 @@ test('写入前核对检查点保存失败时，不发送SDK新增并保持重�
   assert.equal((await host.button()).disabled, true);
   await host.view.submit();
   assert.equal(host.state.tables[0].writes, 0);
+  assert.match(await host.html(), /append-end-write-btn/);
+  await host.view.resumeTask('paused');
+  assert.match(host.view.taskNotice.value, /任务正在停止/);
+  assert.equal((await host.button()).disabled, true);
+  status = 3;
+  await host.view.resumeTask('paused');
+  assert.match(host.view.taskNotice.value, /保存任务结束状态失败/);
+  assert.equal((await host.button()).disabled, true);
+  assert.match(await host.html(), /append-end-write-btn/);
+  rejectEnding = false;
+  await host.view.resumeTask('paused');
+  assert.equal((await host.button()).text, '立即执行');
+  assert.deepEqual(host.state.saved[storageKey], {});
+  assert.equal(host.state.tables[0].writes, 0);
+  assert.equal(stops, 1);
 });
 
-test('失败批次核对到多于预期的新增记录时暂停，禁止继续追加', async t => {
+test('批次已落表但进度持续保存失败，重进后结束任务保留已写入的行', async t => {
+  let status = 0, progressSaves = 0, resultReads = 0;
+  let markers = 0;
+  const host = await mount(t, host => {
+    const table = fakeTable('target', '作者', [{ id: 'id', name: '作者ID', type: 1 }]);
+    host.state.tables.push(table);
+    host.state.saved[storageKey] = { taskId: 'original', baseId: 'base-1', targetTableId: 'target',
+      selectedFieldKeys: ['user_id'], writeMode: 'append', cursor: '' };
+    const save = host.sdk.bridge.setData;
+    host.sdk.bridge.setData = async (key, task) => {
+      if (writesFinishedMarker(key) && ++markers === 1) throw new Error('结束状态未保存');
+      if (writesTaskProgress(key) && task.cursor === 'next') { progressSaves++; return false; }
+      return save(key, task);
+    };
+    const request = host.state.axiosHandler;
+    host.state.axiosHandler = async config => {
+      if (config.url.endsWith('/list')) {
+        resultReads++;
+        return { data: { sta: 0, data: { items: [{ user_id: 'a' }], next_cursor: 'next' } } };
+      }
+      if (config.url.includes('task?task_id=original')) return { data: { sta: 0, data: { status } } };
+      return request(config);
+    };
+  });
+  assert.equal(host.state.tables[0].records.length, 1);
+  assert.equal(host.state.saved[storageKey].cursor, '');
+  assert.match(await host.html(), /append-end-write-btn/);
+  host.unmount();
+  const reopened = await mount(t, () => {}, host);
+  assert.match(await reopened.html(), /append-end-write-btn/);
+  const savesBeforeEnd = progressSaves;
+  status = 3;
+  const original = await reopened.sdk.bridge.getData(storageKey);
+  await reopened.sdk.bridge.setData(storageKey, { ...original, taskId: 'newer', cursor: 'keep' });
+  await reopened.view.resumeTask('paused');
+  assert.match(reopened.view.taskNotice.value, /任务进度已变化/);
+  assert.equal(reopened.state.saved[storageKey].cursor, 'keep');
+  assert.equal(markers, 0);
+  await reopened.sdk.bridge.setData(storageKey, original);
+  await reopened.view.resumeTask('paused');
+  assert.match(reopened.view.taskNotice.value, /结束状态未保存/);
+  assert.match(await reopened.html(), /append-end-write-btn/);
+  await reopened.view.resumeTask('paused');
+  assert.equal((await reopened.button()).text, '立即执行');
+  assert.deepEqual(reopened.state.saved[storageKey], {});
+  assert.equal(progressSaves, savesBeforeEnd, '结束时不补存失败的大检查点');
+  assert.equal(reopened.state.tables[0].records.length, 1);
+  assert.equal(reopened.state.tables[0].writes, 1);
+  reopened.unmount();
+  const after = await mount(t, () => {}, host);
+  assert.equal((await after.button()).text, '立即执行');
+  assert.equal(resultReads, 1);
+});
+
+for (const reachableAgain of [false, true]) {
+  test(`已落表但进度保存失败，原任务查不到后${reachableAgain ? '重新可查则先停止' : '二次确认只结束原进度'}`, async t => {
+    let missing = false, markers = 0, stops = 0;
+    const table = fakeTable('target', '作者', [{ id: 'id', name: '作者ID', type: 1 }]);
+    const host = await mount(t, host => {
+      host.state.tables.push(table);
+      host.state.saved[storageKey] = { taskId: 'original', baseId: 'base-1', targetTableId: 'target',
+        selectedFieldKeys: ['user_id'], writeMode: 'append', cursor: '' };
+      const save = host.sdk.bridge.setData;
+      host.sdk.bridge.setData = async (key, task) => {
+        if (writesFinishedMarker(key)) markers++;
+        if (writesTaskProgress(key) && task.cursor === 'next') return false;
+        return save(key, task);
+      };
+      const request = host.state.axiosHandler;
+      host.state.axiosHandler = async config => {
+        if (config.url.endsWith('/list')) {
+          return { data: { sta: 0, data: { items: [{ user_id: 'a' }], next_cursor: 'next' } } };
+        }
+        if (config.url.includes('task?task_id=original')) {
+          return { data: missing ? { sta: -1, msg: '任务不存在' } : { sta: 0, data: { status: 0 } } };
+        }
+        if (config.url.endsWith('/cancel')) {
+          stops++;
+          return { data: { sta: 0, data: { status: 3 } } };
+        }
+        return request(config);
+      };
+    });
+    assert.equal(table.records.length, 1);
+    assert.match(await host.html(), /append-end-write-btn/);
+    missing = true;
+    await host.view.resumeTask('paused');
+    assert.match(host.view.taskNotice.value, /再次点击只会结束这条恢复进度/);
+    assert.equal(markers, 0);
+    assert.equal(host.state.saved[storageKey].taskId, 'original');
+    missing = !reachableAgain;
+    await host.view.resumeTask('paused');
+    if (reachableAgain) {
+      assert.match(host.view.taskNotice.value, /原任务仍在运行，再次点击将先停止任务/);
+      assert.equal(markers, 0);
+      assert.equal(stops, 0);
+      await host.view.resumeTask('paused');
+    }
+    assert.equal((await host.button()).text, '立即执行');
+    assert.deepEqual(host.state.saved[storageKey], {});
+    assert.equal(markers, 1);
+    assert.equal(stops, reachableAgain ? 1 : 0);
+    assert.equal(table.records.length, 1);
+    assert.equal(table.writes, 1);
+  });
+}
+
+test('失败批次核对到多于预期的新增记录时暂停，允许结束并保留原结果', async t => {
   const entered = deferred(), release = deferred(), scheduled = [];
   const host = await mount(t, host => {
     const table = fakeTable('target', '作者', [{ id: 'id', name: '作者ID', type: 1 }]);
@@ -642,9 +832,11 @@ test('失败批次核对到多于预期的新增记录时暂停，禁止继续�
     host.state.tables.push(table);
     host.state.saved[storageKey] = { taskId: 'task', baseId: 'base-1', targetTableId: 'target', selectedFieldKeys: ['user_id'], writeMode: 'append', cursor: '' };
     const request = host.state.axiosHandler;
-    host.state.axiosHandler = async config => config.url.endsWith('/list')
-      ? { data: { sta: 0, data: { items: [{ user_id: 'a' }], next_cursor: 'next', has_more: false } } }
-      : request(config);
+    host.state.axiosHandler = async config => {
+      if (config.url.endsWith('/list')) return { data: { sta: 0, data: { items: [{ user_id: 'a' }], next_cursor: 'next', has_more: false } } };
+      if (config.url.endsWith('/cancel')) return { data: { sta: 0, data: { status: 3 } } };
+      return request(config);
+    };
   });
   const timeout = globalThis.setTimeout;
   t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
@@ -656,12 +848,96 @@ test('失败批次核对到多于预期的新增记录时暂停，禁止继续�
     await scheduled.shift()();
     assert.equal(host.state.tables[0].records.length, 2);
     assert.equal(host.view.loading.value, false);
-    assert.equal(host.view.noticeRequiresReopen.value, true);
+    assert.equal(host.view.noticeRequiresReopen.value, false);
     assert.match(host.view.taskNotice.value, /多于预期/);
-    assert.equal((await host.button()).disabled, true);
-    await host.view.submit();
+    const ids = host.state.tables[0].records.map(row => row.recordId);
+    assert.equal((await host.button()).text, '恢复任务');
+    assert.match(await host.html(), /append-end-write-btn/);
+    await host.view.handleTaskAction();
     assert.equal(host.state.tables[0].records.length, 2);
+    await host.view.resumeTask('paused');
+    assert.equal((await host.button()).text, '立即执行');
+    assert.deepEqual(host.state.tables[0].records.map(row => row.recordId), ids);
+    assert.deepEqual(host.state.saved[storageKey], {});
   } finally { release.resolve(); await flush(); }
+});
+
+for (const returned of [1, 0]) {
+  test(`旧追加批次只返回${returned}条时保留原进度并允许结束`, async t => {
+    const original = { recordId: 'old-row', fields: { id: 'a' } };
+    const table = fakeTable('target', '作者', [{ id: 'id', name: '作者ID', type: 1 }], [original]);
+    const host = await mount(t, host => {
+      host.state.tables.push(table);
+      host.state.saved[storageKey] = { taskId: 'old', baseId: 'base-1', targetTableId: 'target', cursor: '',
+        selectedFieldKeys: ['user_id'], writeMode: 'append', appendState: { totalCount: 2, pending: {
+          fieldIds: ['id'], keys: ['["a"]', '["b"]'], knownRecordIds: ['old-row'],
+        } } };
+      const request = host.state.axiosHandler;
+      host.state.axiosHandler = async config => {
+        if (config.url.endsWith('/list')) return { data: { sta: 0, data: { items: returned ? [{ user_id: 'a' }] : [], next_cursor: 'next' } } };
+        if (config.url.includes('/blogger/search/task?')) return { data: { sta: 0, data: { status: 1 } } };
+        return request(config);
+      };
+    });
+    assert.match(host.view.taskNotice.value, /待核对批次与原结果不一致/);
+    assert.equal((await host.button()).text, '恢复任务');
+    assert.match(await host.html(), /append-end-write-btn/);
+    assert.equal(host.state.saved[storageKey].cursor, '');
+    assert.equal(table.writes, 0);
+    await host.view.resumeTask('paused');
+    assert.equal((await host.button()).text, '立即执行');
+    assert.deepEqual(table.records, [original]);
+  });
+}
+
+for (const repeated of [true, false]) {
+  test(`独立作者搜索：${repeated ? '超长重复' : '超长有效'}关键词能保存并重进恢复原任务`, async t => {
+    const words = repeated ? ['露营装备'] : Array.from({ length: 100 }, (_, i) => '🧪'.repeat(220) + i);
+    const old = await mount(t, host => {
+      const save = host.sdk.bridge.setData;
+      host.sdk.bridge.setData = async (key, value) => {
+        assert.ok(Buffer.byteLength(JSON.stringify(value)) <= 80 * 1024);
+        return save(key, value);
+      };
+      const request = host.state.axiosHandler;
+      host.state.axiosHandler = config => config.url.includes('/blogger/search/task?')
+        ? { data: { sta: 0, data: { status: 0, processed: 3, total: 4, keywords: words } } }
+        : request(config);
+    });
+    old.view.form.value.keyword = (repeated ? Array(20000).fill(words[0]) : words).join('\n');
+    await old.view.handleTaskAction();
+    assert.equal(old.state.saved[storageKey]?.taskId, 'new');
+    assert.deepEqual(old.requests.find(config => config.method === 'post' && config.url.endsWith('/task')).data.keyword, words);
+    const progress = await old.sdk.bridge.getData(`${storageKey}:progress:base-1:new`);
+    assert.equal(progress?.latestStatus.processed, 3);
+    assert.equal('keywords' in progress.latestStatus, false);
+    assert.deepEqual(old.view.searchTask.getActiveTask().latestStatus.keywords, words);
+    old.unmount();
+    const reopened = await mount(t, () => {}, old);
+    assert.equal(reopened.view.form.value.keyword, words.join('\n'));
+    assert.equal(reopened.view.searchTask.getActiveTask().taskId, 'new');
+    assert.equal(old.requests.filter(config => config.method === 'post' && config.url.endsWith('/task')).length, 1);
+  });
+}
+
+test('独立作者搜索：超长首关键词分块保存，输出表名沿用现有长度限制', async t => {
+  const keyword = '露营装备'.repeat(7084);
+  const old = await mount(t, host => {
+    const save = host.sdk.bridge.setData;
+    host.sdk.bridge.setData = async (key, value) => {
+      assert.ok(Buffer.byteLength(JSON.stringify(value)) <= 80 * 1024);
+      return save(key, value);
+    };
+  });
+  Object.assign(old.view.form.value, { social_type: 'douyin', keyword });
+  await old.view.handleTaskAction();
+  assert.equal(old.state.saved[storageKey]?.tableName, keyword.slice(0, 80));
+  assert.deepEqual(old.requests.find(config => config.method === 'post' && config.url.endsWith('/task')).data.keyword, [keyword]);
+  old.unmount();
+  const reopened = await mount(t, () => {}, old);
+  assert.equal(reopened.view.form.value.keyword, keyword);
+  assert.equal(reopened.view.searchTask.getActiveTask().taskId, 'new');
+  assert.equal(old.requests.filter(config => config.method === 'post' && config.url.endsWith('/task')).length, 1);
 });
 
 for (const rangeType of ['pages', 'all']) {
@@ -1152,5 +1428,544 @@ for (const [label, source, base, prefix] of [
     assert.equal(calls[1].data.after_id, 'cursor-2');
     assert.equal(calls[2].data.task_id, 'old/task');
     assert.equal(host.state.saved[storageKey].cursor, 'cursor-2');
+  });
+}
+
+test('独立作者搜索：目标表删除后可结束任务，自动重新读取不会清除进度', async t => {
+  const host = await mount(t, host => {
+    host.state.saved[storageKey] = { taskId: 'old-deleted', targetTableId: 'deleted', baseId: 'base-1', cursor: 'saved' };
+    host.sdk.base.isTableExist = async id => { assert.equal(id, 'deleted'); return false; };
+    host.sdk.base.getTableById = async id => {
+      assert.equal(id, 'deleted');
+      throw Object.assign(new Error('SDK table missing'), { code: 10212998 });
+    };
+    const request = host.state.axiosHandler;
+    host.state.axiosHandler = async config => {
+      if (config.url.endsWith('/list')) return { data: { sta: 0, data: { items: [{ user_id: 'one' }], next_cursor: 'new' } } };
+      if (config.method === 'get' && config.url.includes('/blogger/search/task')) return { data: { sta: 0, data: { status: 3 } } };
+      return request(config);
+    };
+  });
+  assert.equal((await host.button()).text, '结束本次任务');
+  assert.match(await host.html(), /原输出表已删除/);
+  assert.equal(host.state.saved[storageKey].cursor, 'saved');
+
+  await host.view.refreshSavedTask(false);
+  assert.equal(host.state.saved[storageKey].taskId, 'old-deleted');
+  assert.equal((await host.button()).text, '结束本次任务');
+
+  await host.view.handleTaskAction();
+  assert.equal(host.state.saved[storageKey].taskId, 'old-deleted');
+  assert.equal((await host.button()).text, '立即执行');
+  assert.equal(host.requests.filter(config => config.url.endsWith('/cancel')).length, 0);
+});
+
+
+test('独立作者搜索：原表仍在时可从恢复页主动结束原任务', async t => {
+  const host = await mount(t, host => {
+    host.state.saved[storageKey] = { taskId: 'old', baseId: 'base-1', targetTableId: 'original' };
+    host.sdk.base.isTableExist = async () => true;
+    host.sdk.base.getTableById = async () => { throw Object.assign(new Error('目标表读取超时'), { stopPolling: true }); };
+    const request = host.state.axiosHandler;
+    host.state.axiosHandler = async config => {
+      if (config.url.endsWith('/list')) return { data: { sta: 0, data: { items: [{ user_id: 'one' }], next_cursor: 'new' } } };
+      if (config.method === 'get' && config.url.includes('/blogger/search/task')) return { data: { sta: 0, data: { status: 3 } } };
+      return request(config);
+    };
+  });
+  for (let i = 0; i < 25 && host.view.loading.value; i++) await flush();
+  assert.equal((await host.button()).text, '恢复任务');
+  assert.match(await host.html(), /<button[^>]+append-end-write-btn[^>]*>.*结束本次任务/s);
+  host.props.apiKeySaving = true;
+  assert.doesNotMatch(await host.html(), /append-end-write-btn/);
+  await host.view.resumeTask('paused');
+  assert.equal(host.state.saved[storageKey].taskId, 'old');
+  host.props.apiKeySaving = false;
+  await host.view.resumeTask('paused');
+  assert.equal((await host.button()).text, '立即执行');
+  assert.deepEqual(host.state.saved[storageKey], {});
+  assert.equal(host.requests.filter(config => config.url.endsWith('/cancel')).length, 0);
+});
+
+test('独立作者搜索：重读失败后保留原任务的结束入口', async t => {
+  const host = await mount(t, host => {
+    host.state.saved[storageKey] = { taskId: 'old', baseId: 'base-1', targetTableId: 'original' };
+    host.sdk.base.isTableExist = async () => true;
+    host.sdk.base.getTableById = async () => { throw Object.assign(new Error('目标表读取超时'), { stopPolling: true }); };
+    const request = host.state.axiosHandler;
+    host.state.axiosHandler = async config => {
+      if (config.url.endsWith('/list')) return { data: { sta: 0, data: { items: [{ user_id: 'one' }], next_cursor: 'new' } } };
+      if (config.method === 'get' && config.url.includes('/blogger/search/task')) return { data: { sta: 0, data: { status: 3 } } };
+      return request(config);
+    };
+  });
+  for (let i = 0; i < 25 && host.view.loading.value; i++) await flush();
+  assert.match(await host.html(), /append-end-write-btn/);
+  const read = host.sdk.bridge.getData;
+  host.sdk.bridge.getData = async key => {
+    if (typeof key === 'string' && writesTaskProgress(key)) throw new Error('读取恢复进度失败');
+    return read(key);
+  };
+  await host.view.handleTaskAction();
+  assert.equal((await host.button()).text, '恢复任务');
+  assert.match(await host.html(), /读取恢复进度失败/);
+  assert.match(await host.html(), /append-end-write-btn/);
+  host.sdk.bridge.getData = read;
+  await host.view.resumeTask('paused');
+  assert.equal((await host.button()).text, '立即执行');
+});
+
+for (const mapped of [false, true]) {
+  test(`独立作者搜索：旧批次${mapped ? '映射失效' : '字段被替换'}时允许安全结束，保留已落表的行`, async t => {
+    const original = { recordId: 'historical', fields: { id: 'a' } };
+    const table = fakeTable('target', '作者', [{ id: 'id', name: '作者ID', type: 1 }], [original]);
+    const cancelled = [];
+    const checkpoint = { taskId: 'old', baseId: 'base-1', targetTableId: 'target', cursor: '',
+      selectedFieldKeys: ['user_id'], writeMode: 'append',
+      ...(mapped ? { fieldMappings: [{ source_key: 'user_id', target_field_id: 'original-id' }] } : {}),
+      appendState: { totalCount: 1, pending: {
+        fieldIds: ['original-id'], keys: ['["a"]'], knownRecordIds: ['historical'],
+      } } };
+    const host = await mount(t, host => {
+      host.state.tables.push(table);
+      host.state.saved[storageKey] = checkpoint;
+      const request = host.state.axiosHandler;
+      host.state.axiosHandler = async config => {
+        if (config.url.endsWith('/list')) return { data: { sta: 0, data: { items: [{ user_id: 'a' }], next_cursor: 'next' } } };
+        if (config.url.endsWith('/cancel')) {
+          cancelled.push(config.data.task_id);
+          return { data: { sta: 0, data: { status: 3 } } };
+        }
+        return request(config);
+      };
+    });
+    assert.deepEqual(await host.button(), { text: '恢复任务', disabled: false, loading: false });
+    assert.match(host.view.taskNotice.value, mapped ? /映射的目标字段不存在/ : /待核对批次或目标字段与原结果不一致/);
+    assert.match(await host.html(), /<button[^>]+append-end-write-btn[^>]*>.*结束本次任务/s);
+    // 直接重试时原字段仍未恢复，继续保留原进度，也不能追加。
+    await host.view.handleTaskAction();
+    assert.equal(table.writes, 0);
+    assert.deepEqual(table.fields.map(field => field.id), ['id']);
+    assert.deepEqual(host.state.saved[storageKey], checkpoint);
+    await host.view.resumeTask('paused');
+    assert.equal((await host.button()).text, '立即执行');
+    assert.deepEqual(host.state.saved[storageKey], {});
+    assert.deepEqual(table.records, [original]);
+    assert.deepEqual(cancelled, ['old']);
+  });
+}
+
+test('独立作者搜索：两万条同 ID 历史行分块保存，部分落表后重进只补缺失结果', async t => {
+  const historical = Array.from({ length: 20000 }, (_, index) => ({
+    recordId: `rec${String(index).padStart(14, '0')}`, fields: { id: 'a' },
+  }));
+  const table = fakeTable('target', '作者', [{ id: 'id', name: '作者ID', type: 1 }], historical);
+  const writes = [], sizes = [];
+  const add = table.addRecords;
+  table.addRecords = async rows => {
+    writes.push(rows.length);
+    if (writes.length === 1) {
+      await add(rows.slice(0, 1));
+      throw new Error('部分落表后响应超时');
+    }
+    return add(rows);
+  };
+  const first = await mount(t, host => {
+    host.state.tables.push(table);
+    host.state.saved[storageKey] = { taskId: 'large', baseId: 'base-1', targetTableId: 'target', cursor: '',
+      selectedFieldKeys: ['user_id'], writeMode: 'append' };
+    const save = host.sdk.bridge.setData;
+    host.sdk.bridge.setData = async (key, value) => {
+      const bytes = Buffer.byteLength(JSON.stringify(value));
+      sizes.push(bytes);
+      if (bytes > 102400) throw new Error('set data error, msg: set block entity error');
+      return save(key, value);
+    };
+    const request = host.state.axiosHandler;
+    host.state.axiosHandler = config => config.url.endsWith('/list')
+      ? { data: { sta: 0, data: config.data.after_id ? { items: [] } : {
+        items: [{ user_id: 'a' }, { user_id: 'b' }], next_cursor: 'next', has_more: false,
+      } } }
+      : request(config);
+  });
+  for (let i = 0; i < 25 && writes.length === 0; i++) await flush();
+  assert.deepEqual(writes, [2]);
+  assert.equal(first.state.saved[storageKey].cursor, '');
+  assert.equal(table.records.length, 20001);
+  first.unmount();
+  const reopened = await mount(t, () => {}, first);
+  for (let i = 0; i < 25 && reopened.state.saved[storageKey].cursor !== 'next'; i++) await flush();
+  assert.deepEqual(writes, [2, 1]);
+  assert.ok(Math.max(...sizes) <= 80 * 1024);
+  assert.equal(reopened.state.saved[storageKey].writtenCount, 2);
+  assert.deepEqual(table.records.slice(0, 20000), historical);
+  assert.deepEqual(table.records.slice(20000).map(record => record.fields.id), ['a', 'b']);
+  assert.equal(reopened.requests.filter(config => config.url.endsWith('/blogger/search/task') && config.method === 'post').length, 0);
+  const fragments = Object.entries(reopened.state.saved).filter(([key]) => key.includes(':part:'));
+  assert.ok(fragments.length > 1);
+  assert.ok(fragments.every(([, value]) => Object.keys(value).length === 0));
+});
+
+test('独立作者搜索：40 条长简介和头像地址的核对内容分块保存，重进只补缺失结果', async t => {
+  const items = Array.from({ length: 40 }, (_, index) => ({
+    user_id: `author-${index}`, signature: '简介'.repeat(95),
+    avatar: `https://example.test/avatar?token=${index}` + 's'.repeat(1600),
+  }));
+  const original = { recordId: 'historical', fields: { id: 'author-0', bio: '原简介', avatar: '原头像' } };
+  const table = fakeTable('target', '作者', [
+    { id: 'id', name: '作者ID', type: 1 },
+    { id: 'bio', name: '个人简介', type: 1 },
+    { id: 'avatar', name: '作者头像', type: 1 },
+  ], [original]);
+  const writes = [], savedParts = [];
+  const add = table.addRecords;
+  table.addRecords = async rows => {
+    writes.push(rows.length);
+    if (writes.length === 1) {
+      await add(rows.slice(0, 1));
+      throw new Error('部分落表后响应超时');
+    }
+    return add(rows);
+  };
+  const first = await mount(t, host => {
+    host.state.tables.push(table);
+    host.state.saved[storageKey] = { taskId: 'large-result', baseId: 'base-1', targetTableId: 'target', cursor: '',
+      selectedFieldKeys: ['user_id', 'signature', 'avatar'], writeMode: 'append' };
+    const save = host.sdk.bridge.setData;
+    host.sdk.bridge.setData = async (key, value) => {
+      assert.ok(Buffer.byteLength(JSON.stringify(value)) <= 80 * 1024);
+      if (key.includes(':part:') && typeof value.data === 'string') savedParts.push(key);
+      return save(key, value);
+    };
+    const request = host.state.axiosHandler;
+    host.state.axiosHandler = config => config.url.endsWith('/list')
+      ? { data: { sta: 0, data: config.data.after_id ? { items: [] } : { items, next_cursor: 'next', has_more: false } } }
+      : request(config);
+  });
+  for (let i = 0; i < 25 && table.records.length < 2; i++) await flush();
+  assert.deepEqual(writes, [40]);
+  assert.ok(savedParts.length > 1);
+  assert.equal(first.state.saved[storageKey].cursor, '');
+  assert.equal(table.records.length, 2);
+  first.unmount();
+  const reopened = await mount(t, () => {}, first);
+  for (let i = 0; i < 25 && reopened.state.saved[storageKey].cursor !== 'next'; i++) await flush();
+  assert.deepEqual(writes, [40, 39]);
+  assert.equal(reopened.state.saved[storageKey].writtenCount, 40);
+  assert.deepEqual(table.records[0], original);
+  assert.deepEqual(table.records.slice(1).map(row => row.fields), items.map(item => ({
+    id: item.user_id, bio: item.signature, avatar: item.avatar,
+  })));
+});
+
+test('独立作者搜索：首次保存和重进补存都失败时可结束同一已创建任务', async t => {
+  const host = await mount(t, host => {
+    const setData = host.sdk.bridge.setData;
+    host.sdk.bridge.setData = async (key, value) => {
+      if (key === storageKey) throw new Error('首次保存失败');
+      return setData(key, value);
+    };
+    const request = host.state.axiosHandler;
+    host.state.axiosHandler = async config => {
+      if (config.method === 'get' && config.url.includes('/blogger/search/task')) return { data: { sta: 0, data: { status: 3 } } };
+      return request(config);
+    };
+  });
+  host.view.form.value.keyword = '猫';
+  await host.view.handleTaskAction();
+  assert.equal((await host.button()).text, '恢复任务');
+  assert.match(await host.html(), /append-end-write-btn/);
+  host.unmount();
+  const reopened = await mount(t, () => {}, host);
+  assert.equal((await reopened.button()).text, '恢复任务');
+  assert.match(await reopened.html(), /append-end-write-btn/);
+  await reopened.view.resumeTask('paused');
+  assert.equal((await reopened.button()).text, '立即执行');
+  assert.equal(reopened.requests.filter(config => config.method === 'post' && config.url.endsWith('/blogger/search/task')).length, 1);
+  assert.equal(reopened.requests.filter(config => config.url.endsWith('/list')).length, 0);
+});
+
+for (const when of ['重进前', '补存等待表格期间']) {
+  test(`独立作者搜索：${when}发现其他窗口新任务时，保留检查点并恢复新任务`, async t => {
+    const host = await mount(t);
+    const save = host.sdk.bridge.setData;
+    host.sdk.bridge.setData = async (key, value) => {
+      if (key === storageKey) throw new Error('首次保存失败');
+      return save(key, value);
+    };
+    host.view.form.value.keyword = '猫';
+    await host.view.handleTaskAction();
+    assert.equal((await host.button()).text, '恢复任务');
+    const newTask = { baseId: 'base-1', taskId: 'newer', targetTableId: 'other', cursor: 'keep' };
+    host.sdk.bridge.setData = save;
+    let current = host;
+    if (when === '重进前') {
+      await save(storageKey, newTask);
+      host.unmount();
+      current = await mount(t, () => {}, host);
+    } else {
+      const readingBase = deferred(), baseReply = deferred();
+      host.sdk.base.getSelection = async () => {
+        readingBase.resolve();
+        await baseReply.promise;
+        return { baseId: 'base-1' };
+      };
+      const retry = host.view.handleTaskAction();
+      await readingBase.promise;
+      await save(storageKey, newTask);
+      baseReply.resolve();
+      await retry;
+    }
+    assert.equal(current.state.saved[storageKey].taskId, 'newer');
+    assert.equal(current.state.saved[storageKey].cursor, 'keep');
+    assert.equal(current.view.searchTask.getActiveTask().taskId, 'newer');
+    assert.equal((await current.button()).text, '停止任务');
+    assert.doesNotMatch(await current.html(), /append-end-write-btn/);
+    assert.equal(current.requests.filter(({ method, url }) => method === 'post' && url.endsWith('/blogger/search/task')).length, 1);
+    assert.equal(current.requests.filter(({ url }) => url.endsWith('/cancel')).length, 0);
+  });
+}
+
+for (const waitFor of ['任务创建', '当前表格']) {
+  test(`独立作者搜索：首次保存等待${waitFor}时保留并恢复另一窗口的新任务`, async t => {
+    const host = await mount(t);
+    const entered = deferred(), release = deferred();
+    const wait = async () => { entered.resolve(); await release.promise; };
+    if (waitFor === '任务创建') {
+      const request = host.state.axiosHandler;
+      host.state.axiosHandler = async config => {
+        if (config.method === 'post' && config.url.endsWith('/blogger/search/task')) await wait();
+        return request(config);
+      };
+    } else {
+      host.sdk.base.getSelection = async () => { await wait(); return { baseId: 'base-1' }; };
+    }
+    host.view.form.value.keyword = '猫';
+    const submit = host.view.handleTaskAction();
+    await entered.promise;
+    await host.sdk.bridge.setData(storageKey, { baseId: 'base-1', taskId: 'newer', targetTableId: 'other', cursor: 'keep' });
+    release.resolve();
+    await submit;
+    assert.equal(host.state.saved[storageKey].taskId, 'newer');
+    assert.equal(host.state.saved[storageKey].cursor, 'keep');
+    assert.equal((await host.button()).text, '恢复任务');
+    assert.doesNotMatch(await host.html(), /append-end-write-btn/);
+    assert.equal(host.requests.filter(({ url }) => url.includes('task_id=new')).length, 0);
+    await host.view.handleTaskAction();
+    assert.equal(host.view.searchTask.getActiveTask().taskId, 'newer');
+    assert.equal((await host.button()).text, '停止任务');
+    assert.equal(host.state.saved[storageKey].cursor, 'keep');
+    assert.equal(host.requests.filter(({ method, url }) => method === 'post' && url.endsWith('/blogger/search/task')).length, 1);
+    assert.equal(host.requests.filter(({ url }) => url.endsWith('/cancel')).length, 0);
+  });
+}
+
+test('独立作者搜索：原输出表已删除且后台查不到任务时只清除恢复进度', async t => {
+  const host = await mount(t, host => {
+    host.state.saved[storageKey] = { taskId: 'old-deleted', baseId: 'base-1', targetTableId: 'deleted' };
+    host.sdk.base.isTableExist = async id => { assert.equal(id, 'deleted'); return false; };
+    const request = host.state.axiosHandler;
+    host.state.axiosHandler = async config => {
+      if (config.method === 'get' && config.url.includes('/blogger/search/task')) {
+        return { data: { sta: -1, msg: '任务不存在' } };
+      }
+      return request(config);
+    };
+  });
+  assert.equal((await host.button()).text, '结束本次任务');
+  assert.match(host.view.taskNotice.value, /无法确认后台是否已停止/);
+  assert.equal(host.state.saved[storageKey].taskId, 'old-deleted');
+  await host.view.handleTaskAction();
+  assert.equal(host.state.saved[storageKey].taskId, 'old-deleted');
+  assert.equal((await host.button()).text, '立即执行');
+  assert.equal(host.requests.filter(config => config.url.endsWith('/cancel') || config.url.endsWith('/list')).length, 0);
+});
+
+test('独立作者搜索：结果读取查不到任务且原表已删除，保留进度直到用户结束', async t => {
+  const resultReads = [];
+  const host = await mount(t, host => {
+    host.state.saved[storageKey] = { taskId: 'old-deleted', baseId: 'base-1', targetTableId: 'deleted', cursor: 'saved' };
+    host.sdk.base.isTableExist = async id => { assert.equal(id, 'deleted'); return false; };
+    const request = host.state.axiosHandler;
+    host.state.axiosHandler = async config => {
+      if (config.method === 'get' && config.url.includes('/blogger/search/task')) {
+        return { data: { sta: 0, data: { status: 3 } } };
+      }
+      if (config.url.endsWith('/list')) {
+        resultReads.push(config.data.after_id);
+        return { data: { sta: -1, msg: '任务不存在' } };
+      }
+      return request(config);
+    };
+  });
+  assert.equal((await host.button()).text, '结束本次任务');
+  assert.equal(host.state.saved[storageKey].cursor, 'saved');
+  await host.view.handleTaskAction();
+  assert.equal(host.state.saved[storageKey].taskId, 'old-deleted');
+  assert.equal((await host.button()).text, '立即执行');
+  assert.deepEqual(resultReads, ['saved']);
+  assert.equal(host.requests.filter(config => config.url.endsWith('/cancel')).length, 0);
+});
+
+test('独立作者搜索：旧任务结束时另一窗口保存新任务，保留新任务并按原游标恢复', async t => {
+  const checking = deferred(), entered = deferred();
+  const table = fakeTable('new-table', '作者', [{ id: 'id', name: '作者ID', type: 1 }]);
+  const resultReads = [];
+  let probes = 0;
+  const host = await mount(t, host => {
+    host.state.saved[storageKey] = { taskId: 'old', targetTableId: 'removed', baseId: 'base-1', cursor: 'old-cursor' };
+    host.sdk.base.isTableExist = async id => {
+      assert.equal(id, 'removed');
+      if (++probes === 4) { entered.resolve(); await checking.promise; }
+      return false;
+    };
+    const request = host.state.axiosHandler;
+    host.state.axiosHandler = async config => {
+      if (config.method === 'get' && config.url.includes('/blogger/search/task')) {
+        return { data: { sta: 0, data: { status: 1 } } };
+      }
+      if (config.url.endsWith('/list')) {
+        resultReads.push([config.data.task_id, config.data.after_id]);
+        if (config.data.task_id === 'old') return { data: { sta: -1, msg: '任务不存在' } };
+        return { data: { sta: 0, data: { items: [{ user_id: 'author-1' }], next_cursor: 'next' } } };
+      }
+      return request(config);
+    };
+  });
+  assert.equal((await host.button()).text, '结束本次任务');
+  const ending = host.view.handleTaskAction();
+  try {
+    await entered.promise;
+    const current = { taskId: 'new', targetTableId: 'new-table', baseId: 'base-1', cursor: 'saved', writeMode: 'append', selectedFieldKeys: ['user_id'] };
+    host.state.saved[storageKey] = current;
+    checking.resolve();
+    await ending;
+    assert.deepEqual(host.state.saved[storageKey], current);
+    assert.equal((await host.button()).text, '立即执行');
+
+    host.unmount();
+    host.state.tables.push(table);
+    await mount(t, () => {}, host);
+    assert.deepEqual(resultReads, [['old', 'old-cursor'], ['new', 'saved']]);
+    assert.equal(table.records.length, 1);
+    assert.equal(host.state.saved[storageKey].cursor, 'next');
+  } finally {
+    checking.resolve();
+    await ending;
+  }
+});
+
+for (const stage of ['运行状态', '终态', '结果列表', '在途写入']) {
+  test(`独立作者搜索：旧任务结束后忽略迟到的${stage}，保留新任务进度`, async t => {
+    const entered = deferred(), response = deferred();
+    const table = fakeTable('target', '作者', [{ id: 'id', name: '作者ID', type: 1 }]);
+    if (stage === '在途写入') {
+      const addRecords = table.addRecords;
+      table.addRecords = async batch => {
+        entered.resolve();
+        await response.promise;
+        return addRecords(batch);
+      };
+    }
+    const old = { taskId: 'old', baseId: 'base-1', targetTableId: 'target', cursor: 'old-cursor',
+      writeMode: 'append', selectedFieldKeys: ['user_id'] };
+    const next = { ...old, taskId: 'new', cursor: 'new-cursor' };
+    const host = await mount(t, host => {
+      host.state.saved[storageKey] = old;
+      host.state.tables.push(table);
+      const request = host.state.axiosHandler;
+      host.state.axiosHandler = async config => {
+        if (config.method === 'get' && config.url.includes('/blogger/search/task')) {
+          if (stage === '运行状态' || stage === '终态') { entered.resolve(); await response.promise; }
+          return { data: { sta: 0, data: { status: stage === '终态' ? 1 : 0 } } };
+        }
+        if (config.url.endsWith('/list')) {
+          if (stage === '结果列表') { entered.resolve(); await response.promise; }
+          return { data: { sta: 0, data: stage === '结果列表' || stage === '在途写入'
+            ? { items: [{ user_id: 'old-row' }], next_cursor: 'old-next' } : { items: [] } } };
+        }
+        return request(config);
+      };
+    });
+    try {
+      await entered.promise;
+      host.state.saved[`${storageKey}:ended:base-1:target:old`] = true;
+      host.state.saved[storageKey] = next;
+      response.resolve();
+      await flush();
+      assert.deepEqual(host.state.saved[storageKey], next);
+      assert.equal(table.records.length, stage === '在途写入' ? 1 : 0);
+      assert.equal(host.view.searchTask.getActiveTask(), null);
+      assert.match(host.view.taskNotice.value, /其他窗口.*结束/);
+    } finally { response.resolve(); }
+  });
+}
+
+for (const stage of ['状态查询', '停止响应丢失', '清理前读取进度', '清理前最后一次读取进度', '停止前最后一次读取进度', '自动续写读取表格']) {
+  test(`独立作者搜索：${stage}期间只续写仍归属原任务的进度`, async t => {
+    const status = deferred(), entered = deferred();
+    const table = fakeTable('target', '作者', [{ id: 'id', name: '作者ID', type: 1 }]);
+    const cursors = [];
+    const blockedRead = stage === '清理前读取进度' ? 2 : stage.includes('最后一次读取进度') ? 3 : 0;
+    let restored = false, endingStarted = false, reads = 0, selections = 0, stops = 0;
+    const wait = async () => { entered.resolve(); await status.promise; };
+    const host = await mount(t, host => {
+      host.state.saved[storageKey] = { taskId: 'old', baseId: 'base-1', targetTableId: 'target', cursor: 'saved', writeMode: 'append', selectedFieldKeys: ['user_id'] };
+      host.sdk.base.isTableExist = async id => { assert.equal(id, 'target'); return restored; };
+      const readTable = host.sdk.base.getTableById;
+      host.sdk.base.getTableById = async id => {
+        if (!restored && id === 'target') throw Object.assign(new Error('SDK table missing'), { code: 10212998 });
+        return readTable(id);
+      };
+      const readProgress = host.sdk.bridge.getData;
+      host.sdk.bridge.getData = async key => {
+        if (blockedRead && endingStarted && key === storageKey && ++reads === blockedRead) await wait();
+        return readProgress(key);
+      };
+      const selection = host.sdk.base.getSelection;
+      host.sdk.base.getSelection = async () => {
+        if (stage === '自动续写读取表格' && endingStarted && ++selections === 2) await wait();
+        return selection();
+      };
+      const request = host.state.axiosHandler;
+      host.state.axiosHandler = async config => {
+        if (config.url.endsWith('/list')) {
+          cursors.push(config.data.after_id);
+          return { data: { sta: 0, data: { items: [{ user_id: 'author-1' }], next_cursor: 'next' } } };
+        }
+        if (config.url.endsWith('/cancel')) {
+          stops++;
+          await wait();
+          throw new Error('停止响应丢失');
+        }
+        if (config.method === 'get' && config.url.includes('/blogger/search/task')) {
+          if (stage === '状态查询' && endingStarted && !restored) await wait();
+          const running = ['停止响应丢失', '停止前最后一次读取进度'].includes(stage) && !restored;
+          return { data: { sta: 0, data: { status: running ? 0 : 1 } } };
+        }
+        return request(config);
+      };
+    });
+    assert.equal((await host.button()).text, '结束本次任务');
+    const replaced = stage === '自动续写读取表格';
+    const restoreTable = () => { restored = true; host.state.tables.push(table); };
+    if (replaced) restoreTable();
+    endingStarted = true;
+    const ending = host.view.handleTaskAction();
+    try {
+      await entered.promise;
+      if (replaced) host.state.saved[storageKey] = { ...host.state.saved[storageKey], taskId: 'another-task', cursor: 'another-cursor' };
+      else restoreTable();
+      status.resolve();
+      await ending;
+      assert.equal(host.state.saved[storageKey].taskId, replaced ? 'another-task' : 'old');
+      assert.equal(host.state.saved[storageKey].cursor, replaced ? 'another-cursor' : 'next');
+      assert.equal(table.records.length, replaced ? 0 : 1);
+      assert.deepEqual(cursors, replaced ? ['saved'] : ['saved', 'saved']);
+      assert.equal(stops, stage === '停止响应丢失' ? 1 : 0);
+    } finally {
+      status.resolve();
+      await ending;
+    }
   });
 }
