@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { loadModules } from './helpers.mjs';
 
 async function setup(t) {
@@ -37,6 +38,83 @@ test('批量写入失败保留游标；重试成功后才持久化新游标', as
     await host.scheduled.shift()();
     assert.equal(host.state.saved.task.cursor, 'cursor-1');
     assert.equal(host.state.saved.task.writtenCount, 1);
+  } finally { await host.close(); }
+});
+
+test('写前分块保存中途失败保留上一份进度，恢复后只写一次', async t => {
+  const host = await setup(t);
+  try {
+    const previous = { taskId: 'large', baseId: 'base-1', targetTableId: 'table', cursor: 'previous', writtenCount: 10 };
+    const progressKey = 'task:progress:base-1:large';
+    host.state.saved.task = previous;
+    await host.sdk.bridge.setData(progressKey, previous);
+    const save = host.sdk.bridge.setData;
+    const staged = [], errors = [];
+    let fail = true, writes = 0;
+    host.sdk.bridge.setData = async (key, value) => {
+      if (fail && key.includes(':part:') && typeof value.data === 'string') {
+        staged.push(key);
+        if (staged.length === 2) return false;
+      }
+      return save(key, value);
+    };
+    const options = {
+      requestStop: async () => ({ status: 3 }),
+      getResults: async task => task.cursor === 'previous'
+        ? { items: [{ user_id: 'large' }], next_cursor: 'next' } : { items: [] },
+      writeBatch: async (_, task, { saveProgress }) => {
+        task.appendState = { pending: { knownRecordIds: Array.from({ length: 20000 }, (_, i) => `rec${String(i).padStart(14, '0')}`) } };
+        await saveProgress();
+        writes++;
+        delete task.appendState;
+      },
+      onError: error => errors.push(error),
+    };
+    assert.equal(await host.make(options).resume(), true);
+    assert.equal(writes, 0);
+    assert.equal(staged.length, 2);
+    assert.equal(host.scheduled.length, 0);
+    assert.deepEqual(await host.sdk.bridge.getData(progressKey), previous);
+    assert.equal(typeof errors[0]?.endPausedTask, 'function');
+    for (const key of staged) assert.deepEqual(await host.sdk.bridge.getData(key), {});
+    fail = false;
+    assert.equal(await host.make(options).resume(), true);
+    assert.equal(writes, 1);
+    const written = await host.sdk.bridge.getData(progressKey);
+    assert.equal(written.cursor, 'next');
+    assert.equal(written.writtenCount, 11);
+  } finally { await host.close(); }
+});
+
+test('关键词和历史行 ID 同时分块可完整恢复，任务结束后释放所有分块', async t => {
+  const host = await setup(t);
+  try {
+    const keyword = '🧪'.repeat(22000);
+    const knownRecordIds = Array.from({ length: 20000 }, (_, i) => `rec${String(i).padStart(14, '0')}`);
+    const save = host.sdk.bridge.setData;
+    const parts = new Set();
+    host.sdk.bridge.setData = async (key, value) => {
+      assert.ok(Buffer.byteLength(JSON.stringify(value)) <= 80 * 1024);
+      if (key.includes(':part:')) parts.add(key);
+      return save(key, value);
+    };
+    const original = host.make();
+    await original.start({ taskId: 'large', formData: { keyword }, appendState: { pending: { knownRecordIds } } });
+    original.stop();
+    let paused;
+    const reopened = host.make({
+      getStatus: async () => ({ status: 1 }),
+      requestStop: async () => assert.fail('已结束的后台任务无需停止'),
+      onError: error => { paused = error; },
+    });
+    assert.equal(await reopened.resume(task => {
+      assert.equal(task.formData.keyword, keyword);
+      assert.deepEqual(task.appendState.pending.knownRecordIds, knownRecordIds);
+    }), true);
+    assert.ok(parts.size > 2);
+    assert.equal(await paused.endPausedTask(), true);
+    assert.deepEqual(host.state.saved.task, {});
+    for (const key of parts) assert.deepEqual(await host.sdk.bridge.getData(key), {});
   } finally { await host.close(); }
 });
 
@@ -253,3 +331,117 @@ test('任务混入不可克隆的宿主回调时，只持久化可恢复的纯�
     assert.equal(typeof host.state.saved.task.lastActivityAt, 'number');
   } finally { await host.close(); }
 });
+
+
+for (const operation of ['保存', '清理']) {
+  test(`旧任务已发出的进度${operation}晚于新任务生效，新任务仍从原游标恢复`, async () => {
+    const source = fs.readFileSync(new URL('../src/composables/useIncrementalTask.js', import.meta.url), 'utf8')
+      .replace(/^import .*;\n/gm, '').replace('export const useIncrementalTask', 'const useIncrementalTask');
+    const load = new Function('bitable', 'shallowRef', 'triggerRef', 'setBridgeData', 'toBridgeData', 'setTimeout', 'clearTimeout',
+      `${source}; return useIncrementalTask;`);
+    const shared = new Map([['task', { taskId: 'old', baseId: 'base', targetTableId: 'old-table', cursor: 'old-cursor' }]]);
+    let entered, release;
+    const started = new Promise(resolve => { entered = resolve; });
+    const reply = new Promise(resolve => { release = resolve; });
+    const queries = [];
+    const make = old => {
+      const setData = async (key, value) => {
+        if (old) { entered(); await reply; }
+        shared.set(key, structuredClone(value));
+        return true;
+      };
+      const bitable = {
+        base: { getSelection: async () => ({ baseId: 'base' }) },
+        bridge: { getData: async key => structuredClone(shared.get(key)), setData },
+      };
+      return load(bitable, value => ({ value }), () => {}, setData, structuredClone, () => 1, () => {})({
+        storageKey: 'task',
+        getStatus: async task => { queries.push([task.taskId, task.cursor]); return { status: old && operation === '清理' ? 1 : 0 }; },
+        getResults: async () => ({ items: [] }),
+        writeBatch: async () => assert.fail('用例不应写表'),
+      });
+    };
+    const old = make(true), next = make(false), reopened = make(false);
+    const running = old.resume();
+    try {
+      await started;
+      await next.start({ taskId: 'new', targetTableId: 'new-table', cursor: 'new-cursor' });
+      release();
+      await running;
+      assert.equal(await reopened.resume(), true);
+      assert.deepEqual(queries.at(-1), ['new', 'new-cursor']);
+    } finally {
+      release();
+      old.stop(); next.stop(); reopened.stop();
+    }
+  });
+}
+
+for (const beforeWrite of [false, true]) {
+  test(`同一任务已在另一窗口完成，迟到的${beforeWrite ? '写入前检查点' : '轮询进度'}不会引发重复写入`, async () => {
+    const source = fs.readFileSync(new URL('../src/composables/useIncrementalTask.js', import.meta.url), 'utf8')
+      .replace(/^import .*;\n/gm, '').replace('export const useIncrementalTask', 'const useIncrementalTask');
+    const load = new Function('bitable', 'shallowRef', 'triggerRef', 'setBridgeData', 'toBridgeData', 'setTimeout', 'clearTimeout',
+      `${source}; return useIncrementalTask;`);
+    const saved = { taskId: 'same', baseId: 'base', targetTableId: 'table', cursor: 'previous' };
+    const shared = new Map([['task', saved]]);
+    const waiting = Promise.withResolvers();
+    const delayed = Promise.withResolvers();
+    const writes = [], errors = [], finished = [];
+    let reopenQueries = 0;
+    const make = role => {
+      let tick;
+      const setData = async (key, value) => {
+        const snapshot = structuredClone(value);
+        if (role === 'old' && value.taskId) {
+          waiting.resolve();
+          await delayed.promise;
+        }
+        shared.set(key, snapshot);
+      };
+      const bitable = {
+        base: { getSelection: async () => ({ baseId: 'base' }) },
+        bridge: { getData: async key => structuredClone(shared.get(key)), setData },
+      };
+      const task = load(bitable, value => ({ value }), () => {}, setData, structuredClone,
+        callback => (tick = callback), () => {})({
+        storageKey: 'task',
+        getStatus: async () => {
+          if (role === 'reopen') reopenQueries++;
+          return { status: role === 'old' ? 0 : 1 };
+        },
+        getResults: async task => (role !== 'old' || beforeWrite) && task.cursor === 'previous'
+          ? { items: ['row'], next_cursor: 'last' } : { items: [] },
+        writeBatch: async (items, task, controls) => {
+          await controls.saveProgress();
+          writes.push(...items);
+        },
+        onFinish: () => finished.push(role),
+        onError: error => errors.push(error),
+      });
+      return { task, tick: () => tick() };
+    };
+    const old = make('old'), current = make('current'), reopened = make('reopen');
+    const pending = old.task.resume();
+    try {
+      await waiting.promise;
+      await current.task.resume();
+      await current.tick();
+      assert.deepEqual(finished, ['current']);
+      assert.deepEqual(writes, ['row']);
+      assert.equal([...shared].filter(([key, value]) => key !== 'task' && value.taskId).length, 0,
+        '完成后应清理本轮的滚动进度快照');
+      delayed.resolve();
+      await pending;
+      assert.deepEqual(writes, ['row']);
+      assert.equal(await reopened.task.resume(), false);
+      assert.equal(reopenQueries, 0);
+      assert.deepEqual(writes, ['row']);
+      if (beforeWrite) assert.match(errors[0]?.message, /其他窗口.*结束/);
+    } finally {
+      delayed.resolve();
+      old.task.stop(); current.task.stop(); reopened.task.stop();
+      await pending;
+    }
+  });
+}

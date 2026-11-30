@@ -2,7 +2,7 @@
 import { bitable } from '@lark-base-open/js-sdk';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { feishuRequest as request, API_BASE_URL, FEISHU_API_BASE_URL, FEISHU_API_PATH_PREFIX, LEGACY_FEISHU_API_PATH_PREFIX, buildFeishuApiPath } from '@/utils/request';
-import { BLOGGER_FIELD_MAPPING, getDefaultSelectedFieldKeys, showErrorMsg, useBloggerData } from '@/composables/useBloggerData';
+import { BLOGGER_FIELD_MAPPING, getDefaultSelectedFieldKeys, safeTableName, showErrorMsg, useBloggerData } from '@/composables/useBloggerData';
 import { useIncrementalTask } from '@/composables/useIncrementalTask';
 import { getOrderedTableFields } from '@/utils/tableFields';
 import { setBridgeData } from '@/utils/bridgeStorage';
@@ -84,12 +84,19 @@ const onTaskReady = async (task, restoring = false) => {
 
 // 未保存后端来源的历史任务继续请求旧后端。
 const bloggerTaskApiPath = (task, path) => buildFeishuApiPath(path, task.apiPathPrefix ?? LEGACY_FEISHU_API_PATH_PREFIX);
+const RESULT_BATCH_SIZE = 40;
 
 const searchTask = useIncrementalTask({
+  requestStop: task => cancel(task),
   storageKey,
   isTerminal: status => [1, 2, 3].includes(Number(status.status)),
   getStatus: async task => (await request({ url: `${bloggerTaskApiPath(task, '/v1/feishu/blogger/search/task')}?task_id=${encodeURIComponent(task.taskId)}`, baseURL: task.apiBaseUrl ?? API_BASE_URL, method: 'get', headers: auth() })).data,
-  getResults: async task => (await request({ url: bloggerTaskApiPath(task, '/v1/feishu/blogger/search/list'), baseURL: task.apiBaseUrl ?? API_BASE_URL, method: 'post', headers: auth(), data: { task_id: task.taskId, after_id: task.cursor || '', limit: 40 } })).data,
+  getResults: async task => {
+    const savedCount = task.writeMode === 'append' && task.appendState?.pending ? task.appendState.totalCount : undefined;
+    const limit = Number.isInteger(savedCount) && savedCount > 0 && savedCount <= RESULT_BATCH_SIZE ? savedCount : RESULT_BATCH_SIZE;
+    return (await request({ url: bloggerTaskApiPath(task, '/v1/feishu/blogger/search/list'), baseURL: task.apiBaseUrl ?? API_BASE_URL,
+      method: 'post', headers: auth(), data: { task_id: task.taskId, after_id: task.cursor || '', limit } })).data;
+  },
   writeBatch: async (items, task, controls) => {
     task.appendState ||= {};
     const result = await createAndWriteData(items, task.targetTableId ? 'stream' : '', task.taskId, task.targetTableId || '', task.selectedFieldKeys, {
@@ -128,6 +135,7 @@ const searchTask = useIncrementalTask({
   },
   onError: error => {
     loading.value = false; cancelling.value = false;
+    if (error.taskCreated) hasRecoverableTask.value = true;
     feedback.fail(error, { persist: true });
   },
 });
@@ -266,14 +274,18 @@ watch([() => form.value.radio, () => form.value.table_id], ([radio, tableId], [p
 
 const toggleAll = checked => { selectedFieldKeys.value = checked ? [...allKeys] : [...requiredFieldKeys.value]; };
 const parseKeywords = value => [...new Set(String(value || '').split(/[\n,，]+/).map(item => item.trim()).filter(Boolean))];
-const cancel = async () => {
-  const task = searchTask.getActiveTask();
-  if (!task?.taskId || cancelling.value) return;
-  cancelling.value = true; showToast(getStoppingText());
+const cancel = async (savedTask) => {
+  const task = savedTask || searchTask.getActiveTask();
+  if (!task?.taskId || (!savedTask && (cancelling.value))) return;
+  if (!savedTask) {
+    cancelling.value = true; showToast(getStoppingText());
+  }
   try {
     const response = await request({ url: bloggerTaskApiPath(task, '/v1/feishu/blogger/search/task/cancel'), baseURL: task.apiBaseUrl ?? API_BASE_URL, method: 'post', headers: auth(), data: { task_id: task.taskId } });
     if (response.data?.sta !== 0) throw new Error(response.data?.msg || '停止任务失败');
+    return response.data.data;
   } catch (error) {
+    if (savedTask) throw error;
     if (searchTask.getActiveTask() !== task) return;
     const status = task.latestStatus;
     cancelling.value = Number(status?.status) === 3 || status?.status_text === 'cancel_requested' || !!status?.cancel_requested;
@@ -288,7 +300,7 @@ const submit = async () => {
   try {
     if (taskId.value || hasRecoverableTask.value) {
       prepared = true;
-      await resumeTask();
+      await resumeTask(true);
       return;
     }
     const keywords = parseKeywords(form.value.keyword);
@@ -322,6 +334,9 @@ const submit = async () => {
     if (form.value.radio === 2 && mappingDraft.value.some(item => !item.source_key || !item.target_field_id)) throw new Error('请完成字段映射，或删除未完成的映射');
     prepared = true;
     const formData = { ...form.value };
+    if (new TextEncoder().encode(JSON.stringify(formData.keyword)).length > 80 * 1024) {
+      formData.keyword = keywords.join('\n');
+    }
     const outputSnapshot = {
       targetTableId: formData.radio === 2 ? formData.table_id : '',
       selectedFieldKeys: [...selectedFieldKeys.value],
@@ -348,17 +363,19 @@ const submit = async () => {
       const id = task?.task_id;
       if (!id) throw new Error('创建任务未返回任务ID');
       if (!componentUnmounted) showToast('任务已创建，正在准备获取作者…');
-      return { taskId: id, apiBaseUrl: FEISHU_API_BASE_URL, apiPathPrefix: FEISHU_API_PATH_PREFIX, formData, tableName: keywords[0], totalPages: Number(task.total) || 0, ...outputSnapshot };
+      return { taskId: id, apiBaseUrl: FEISHU_API_BASE_URL, apiPathPrefix: FEISHU_API_PATH_PREFIX, formData, tableName: safeTableName(keywords[0]), totalPages: Number(task.total) || 0, ...outputSnapshot };
     }, onTaskReady);
   } catch (error) {
     if (componentUnmounted) return;
     loading.value = false;
     if (prepared) {
       const active = searchTask.getActiveTask();
-      const reason = (active || error.taskCreated) && !taskId.value
+      if (error.endPausedTask) hasRecoverableTask.value = true;
+      const unconfirmed = !error.endPausedTask && (active || error.taskCreated);
+      const reason = unconfirmed && !taskId.value
         ? `${error?.response?.data?.msg || error.message || '保存任务进度失败'}；任务已创建，但恢复进度未能确认保存，请先核对结果再重新进入插件，勿重复启动。`
         : error;
-      feedback.fail(reason, { persist: hasRecoverableTask.value || !!active || !!error.taskCreated, requiresReopen: !!active || !!error.taskCreated || !!error.requiresReopen });
+      feedback.fail(reason, { persist: hasRecoverableTask.value || !!active || !!error.taskCreated, requiresReopen: !!unconfirmed || !!error.requiresReopen });
     }
     else showErrorMsg(error.message || '提交失败，请稍后重试');
   } finally { submitting.value = false; }
@@ -380,20 +397,38 @@ watch(busy, value => {
   emit('task-state', value);
   if (!value && tableConfigSaveQueued) saveTableOutputConfig(tableConfigSaves.values().next().value?.snapshot);
 }, { immediate: true, flush: 'sync' });
-const resumeTask = async () => {
-  if (componentUnmounted || noticeRequiresReopen.value) return false;
-  loading.value = true;
-  feedback.begin('正在检查未完成任务…');
-  await nextTick();
+const resumeTask = async (endMissingTarget = false, expectedTask) => {
   if (componentUnmounted) return false;
-  const restored = await searchTask.resume(task => onTaskReady(task, true)).catch(error => {
-    hasRecoverableTask.value = true;
-    throw error;
-  });
-  if (!restored && !componentUnmounted) {
-    loading.value = false; taskId.value = ''; hasRecoverableTask.value = false; feedback.hide();
+  if (endMissingTarget === 'paused') {
+    if (props.apiKeySaving || busy.value || !feedback.endPausedAction.value) return;
+    return feedback.endMissingTargetTask(loading, hasRecoverableTask, undefined, undefined, () => { taskId.value = ''; }, feedback.endPausedAction);
   }
-  return restored;
+  if (noticeRequiresReopen.value) return false;
+  if (endMissingTarget && feedback.missingTargetAction?.value) {
+    return feedback.endMissingTargetTask(loading, hasRecoverableTask, undefined, task => resumeTask(false, task), () => { taskId.value = ''; });
+  }
+  loading.value = true;
+  let fallbackEndAction = feedback.endPausedAction.value;
+  feedback.begin('正在检查未完成任务…');
+  try {
+    await nextTick();
+    if (componentUnmounted) return false;
+    const restored = await searchTask.resume(task => {
+      fallbackEndAction = null;
+      return onTaskReady(task, true);
+    }, expectedTask);
+    if (!restored && !componentUnmounted) {
+      loading.value = false; taskId.value = ''; hasRecoverableTask.value = false; feedback.hide();
+    }
+    return restored;
+  } catch (error) {
+    if (!componentUnmounted) {
+      loading.value = false;
+      hasRecoverableTask.value = true;
+      feedback.fail(error, { persist: true, fallbackEndAction });
+    }
+    return false;
+  }
 };
 const refreshSavedTask = async (reloadFields = true) => {
   if (componentUnmounted || noticeRequiresReopen.value || busy.value) return;
@@ -567,7 +602,11 @@ onUnmounted(() => {
           :loading="taskActionState === 'submitting' || taskActionState === 'stopping'"
           :disabled="props.apiKeySaving || (initializing && taskActionState !== 'running') || taskActionState === 'submitting' || taskActionState === 'stopping' || noticeRequiresReopen"
           @click="handleTaskAction"
-        >{{ taskActionState === 'submitting' ? (taskId ? '执行中…' : '准备中…') : taskActionState === 'stopping' ? '正在停止…' : taskActionState === 'running' ? '停止任务' : noticeRequiresReopen ? (taskId ? '请重新进入插件恢复' : '请重新进入插件') : (taskId || hasRecoverableTask) ? '恢复任务' : '立即执行' }}</el-button>
+        >{{ feedback.endingMissingTarget?.value ? '正在结束任务…' : taskActionState === 'submitting' ? (taskId ? '执行中…' : '准备中…') : taskActionState === 'stopping' ? '正在停止…' : taskActionState === 'running' ? '停止任务' : noticeRequiresReopen ? (taskId ? '请重新进入插件恢复' : '请重新进入插件') : (taskId || hasRecoverableTask) ? (feedback.missingTargetAction?.value ? '结束本次任务' : '恢复任务') : '立即执行' }}</el-button>
+        <template v-if="!busy && !props.apiKeySaving && (taskId || hasRecoverableTask) && feedback.endPausedAction?.value">
+          <el-button class="append-end-write-btn" @click="resumeTask('paused')">结束本次任务</el-button>
+          <p class="sub-hint">已写入的数据会保留，未写入的结果将无法继续写入。</p>
+        </template>
     </div>
 
     <TaskFeedback :visible="toastVisible" :text="toastText" :kind="toastType" />

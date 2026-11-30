@@ -61,7 +61,7 @@ const applyFormat = async (field, config) => {
   if (config.dateFormat && type === FieldType.DateTime) await field.setDateFormat(config.dateFormat);
 };
 
-const safeTableName = name => (String(name || '').replace(/[\u0000-\u001f\u007f]/g, '')
+export const safeTableName = name => (String(name || '').replace(/[\u0000-\u001f\u007f]/g, '')
   .replace(/[\\/:*?\[\]]/g, ' ').replace(/\s+/g, ' ').trim() || '作者搜索').slice(0, 80);
 
 export async function createSequentialTable(name) {
@@ -74,21 +74,31 @@ export async function createSequentialTable(name) {
   return bitable.base.addTable({ name: exists ? `${stem}${Math.max(0, ...suffixes) + 1}` : stem });
 }
 
+const pauseAppendCheck = message => Object.assign(
+  new Error(`${message}。核对后可点击「恢复任务」，也可以结束本次任务。`),
+  { stopPolling: true },
+);
+
 // 先验证现有列，再补齐缺失列；显式映射失效时不能退回同名匹配。
 async function resolveFields(table, selectedKeys, options = {}) {
   const metas = await table.getFieldMetaList();
   const mappings = new Map((options.fieldMappings || []).map(mapping => [mapping.source_key, mapping.target_field_id]));
+  const checkingAppend = !!options.appendState?.pending;
+  const fieldError = checkingAppend ? pauseAppendCheck : message => new Error(message);
   const resolved = [];
   for (const config of activeFields(selectedKeys, options)) {
     const mappedId = mappings.get(config.key);
     const meta = mappedId
       ? metas.find(meta => meta.id === mappedId)
       : [config.name, ...(config.legacyNames || [])].map(name => metas.find(meta => meta.name === name)).find(Boolean);
-    if (mappedId && !meta) throw new Error(`字段“${config.name}”映射的目标字段不存在`);
+    if (mappedId && !meta) throw fieldError(`字段“${config.name}”映射的目标字段不存在`);
+    if (!meta && checkingAppend) {
+      throw fieldError(`待核对批次的目标字段“${config.name}”不存在`);
+    }
     const { field, fieldType: type } = meta
       ? await resolveWritableField(table, await table.getFieldById(meta.id))
       : { field: null, fieldType: config.type };
-    if (!allowedTypes(config).includes(type)) throw new Error(`字段“${config.name}”类型不匹配，请修改目标字段类型或字段映射`);
+    if (!allowedTypes(config).includes(type)) throw fieldError(`字段“${config.name}”类型不匹配，请修改目标字段类型或字段映射`);
     resolved.push({ config, field, type });
   }
   for (const entry of resolved) {
@@ -102,11 +112,11 @@ async function resolveFields(table, selectedKeys, options = {}) {
   return resolved;
 }
 
-const readTableRecords = async table => {
+const readTableRecords = async (table, filter) => {
   const records = [];
   let pageToken;
   do {
-    const page = await table.getRecordsByPage({ pageSize: 200, pageToken });
+    const page = await table.getRecordsByPage({ pageSize: 200, pageToken, ...(filter ? { filter } : {}) });
     records.push(...(page.records || []));
     if (page.hasMore && (!page.pageToken || page.pageToken === pageToken)) throw new Error('读取现有表记录时未返回有效分页游标');
     pageToken = page.hasMore ? page.pageToken : undefined;
@@ -178,7 +188,7 @@ export function useBloggerData(getTableName) {
       // 沿用推荐词的失败批次核对；只保存当前批次匹配的历史ID，保留正常追加语义。
       const state = options.appendState;
       if (state.totalCount !== undefined && state.totalCount !== records.length) {
-        throw Object.assign(new Error('待核对批次与原结果不一致，请核对后重新进入插件'), { stopPolling: true, requiresReopen: true });
+        throw pauseAppendCheck('待核对批次与原结果不一致');
       }
       state.totalCount = records.length;
       const fieldIds = fields.map(({ field }) => field.id);
@@ -189,6 +199,23 @@ export function useBloggerData(getTableName) {
         if (type === FieldType.Url && Array.isArray(value)) return value.map(({ type, text, link }) => ({ type, text, link }));
         return value ?? null;
       }));
+      const idField = fields.find(({ config }) => config.key === 'user_id').field;
+      const idOf = values => {
+        const value = values[idField.id];
+        return Array.isArray(value) ? value.map(part => part.text).join('') : String(value ?? '');
+      };
+      const readBatchCandidates = async batch => {
+        const ids = [...new Set(batch.map(record => idOf(record.fields)))];
+        const candidates = [];
+        for (const values of chunks(ids, 100)) {
+          const conditions = values.map(value => value ? { fieldId: idField.id, operator: 'is', value }
+            : { fieldId: idField.id, operator: 'isEmpty' });
+          const records = await readTableRecords(table, { conjunction: 'or', conditions });
+          const expected = new Set(values);
+          candidates.push(...records.filter(record => expected.has(idOf(record.fields))));
+        }
+        return candidates;
+      };
       recordIds.push(...(state.recordIds || []));
       for (const batch of chunks(records.slice(state.completedCount || 0))) {
         const keys = batch.map(record => recordKey(record.fields));
@@ -201,31 +228,36 @@ export function useBloggerData(getTableName) {
             return recordKey(Object.fromEntries(state.pending.fieldIds.map((id, index) => [id, values[index]])));
           });
           if (JSON.stringify(state.pending.fieldIds) !== JSON.stringify(fieldIds) || JSON.stringify(savedKeys) !== JSON.stringify(keys)) {
-            throw Object.assign(new Error('待核对批次或目标字段与原结果不一致，请核对后重新进入插件'), { stopPolling: true, requiresReopen: true });
+            throw pauseAppendCheck('待核对批次或目标字段与原结果不一致');
           }
+          const confirmed = state.pending.confirmedRecordIds || [];
           const known = new Set(state.pending.knownRecordIds);
+          for (const recordId of confirmed) {
+            if (recordId) known.add(recordId);
+          }
           const expected = new Map();
-          keys.forEach(key => expected.set(key, (expected.get(key) || 0) + 1));
+          keys.forEach((key, index) => {
+            if (!confirmed[index]) expected.set(key, (expected.get(key) || 0) + 1);
+          });
           const matches = new Map();
-          for (const record of await readTableRecords(table)) {
+          for (const record of await readBatchCandidates(batch)) {
             if (known.has(record.recordId)) continue;
             const key = recordKey(record.fields);
             if (!expected.has(key)) continue;
             const ids = matches.get(key) || [];
             ids.push(record.recordId);
-            if (ids.length > expected.get(key)) throw Object.assign(new Error('核对到多于预期的相同记录，请检查目标表后重新进入插件'), { stopPolling: true, requiresReopen: true });
+            if (ids.length > expected.get(key)) throw pauseAppendCheck('目标表中与本批匹配的新增记录多于预期');
             matches.set(key, ids);
           }
-          pending = batch.filter((_, index) => {
-            const ids = matches.get(keys[index]);
-            if (!ids?.length) return true;
-            recovered.push(ids.shift());
-            return false;
-          });
+          const checked = keys.map((key, index) => confirmed[index] || matches.get(key)?.shift() || null);
+          if (checked.some(Boolean)) state.pending.confirmedRecordIds = checked;
+          recovered.push(...checked.filter(Boolean));
+          pending = batch.filter((_, index) => !checked[index]);
         } else {
           const expected = new Set(keys);
-          state.pending = { fieldIds, keys, knownRecordIds: (await readTableRecords(table))
-            .filter(record => expected.has(recordKey(record.fields))).map(record => record.recordId) };
+          // 有作者 ID 的历史行始终排除，无 ID 时仍按原内容确定该批基线。
+          state.pending = { fieldIds, keys, knownRecordIds: (await readBatchCandidates(batch))
+            .filter(record => idOf(record.fields) || expected.has(recordKey(record.fields))).map(record => record.recordId) };
         }
         await options.onBeforeWrite?.();
         const added = pending.length ? await table.addRecords(pending.map(record => record.cells)) : [];

@@ -3,9 +3,27 @@ import { createServer as createHttpServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import vue from '@vitejs/plugin-vue';
 
+// 断言可读取当前任务的进度，模拟 SDK 仍按真实的物理键读写。
+export const taskProgressView = entries => new Proxy(entries, {
+  get(target, key) {
+    const initial = target[key];
+    if (typeof key !== 'string' || key.includes(':') || !initial?.taskId) return initial;
+    const prefix = `${key}:progress:${[initial.baseId || '', initial.taskId].map(encodeURIComponent).join(':')}`;
+    const aggregateKey = `${prefix}:${initial.retryGeneration ?? 0}`;
+    const progress = target[aggregateKey] ?? target[prefix];
+    const completed = target[`${aggregateKey}:finished`] ?? target[`${prefix}:finished`];
+    return completed?.finished === true || progress?.finished === true ? {} : progress ?? initial;
+  },
+});
+
 // SDK 与多维表格通信，测试只替换宿主边界；业务模块仍由 Vite 加载执行。
 export async function loadModules(paths, mode = 'development', options = {}) {
-  const state = { baseId: 'base-1', saved: {}, tables: [], notices: [] };
+  let entries = {};
+  const state = {
+    baseId: 'base-1', tables: [], notices: [],
+    get saved() { return taskProgressView(entries); },
+    set saved(value) { entries = value; },
+  };
   const sdk = {
     base: {
       onSelectionChange: () => () => {},
@@ -25,8 +43,8 @@ export async function loadModules(paths, mode = 'development', options = {}) {
     },
     ui: { switchToTable: async () => {} },
     bridge: {
-      getData: async key => structuredClone(state.saved[key]),
-      setData: async (key, value) => { state.saved[key] = structuredClone(value); },
+      getData: async key => structuredClone(entries[key]),
+      setData: async (key, value) => { entries[key] = structuredClone(value); },
     },
   };
   const token = `__bloggerTest${Math.random().toString(36).slice(2)}`;
@@ -80,7 +98,7 @@ export function fakeTable(id, name, fields = [], records = []) {
     getValue: async recordId => table.records.find(record => record.recordId === recordId).fields[meta.id],
     setFormatter: async formatter => { meta.formatter = formatter; },
     setDateFormat: async format => { meta.dateFormat = format; },
-    createCell: async value => ({ fieldId: meta.id, value, getValue: async () => value }),
+    createCell: async value => ({ fieldId: meta.id, value, getFieldId: () => meta.id, getValue: async () => value }),
   });
   Object.assign(table, {
     getFieldMetaList: async () => table.fields,
@@ -100,11 +118,20 @@ export function fakeTable(id, name, fields = [], records = []) {
       table.fields.push({ ...config, id });
       return id;
     },
-    getRecordsByPage: async () => ({ records: structuredClone(table.records), hasMore: false }),
+    getRecordsByPage: async ({ filter } = {}) => {
+      const records = filter ? table.records.filter(row => filter.conditions.some(condition => {
+        const value = row.fields[condition.fieldId];
+        const text = Array.isArray(value) ? value.map(part => part.text).join('') : String(value ?? '');
+        if (condition.operator === 'isEmpty') return text === '';
+        return typeof condition.value === 'number' ? value === condition.value : text === condition.value;
+      })) : table.records;
+      return { records: structuredClone(records), hasMore: false };
+    },
     addRecords: async batch => {
       table.writes++;
-      return batch.map(cells => {
-        const record = { recordId: `record-${table.records.length + 1}`, fields: Object.fromEntries(cells.map(cell => [cell.fieldId, cell.value])) };
+      return batch.map(row => {
+        const fields = Array.isArray(row) ? Object.fromEntries(row.map(cell => [cell.fieldId, cell.value])) : row.fields;
+        const record = { recordId: `record-${table.records.length + 1}`, fields };
         table.records.push(record);
         return record.recordId;
       });
